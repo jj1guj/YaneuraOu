@@ -2961,8 +2961,11 @@ RepetitionState Position::is_repetition(int ply) const
 
 				return REPETITION_DRAW;
 			}
-			else {
+			else if (i <= ply) {
 				// 優等局面か劣等局面であるか。(手番が相手番になっている場合はいま考えない)
+				// 📝 優等局面・劣等局面はrootより遡って判定しない。(探索部のコメントにある通り。
+				//     cf. https://github.com/yaneurao/YaneuraOu/issues/264 )
+				//     i <= ply は、比較対象の局面がroot以降(rootを含む)であることを意味する。
 				if (hand_is_equal_or_superior(st ->hand , stp->hand))
 					return REPETITION_SUPERIOR;
 				if (hand_is_equal_or_superior(stp->hand , st ->hand))
