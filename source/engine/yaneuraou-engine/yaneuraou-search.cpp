@@ -4633,6 +4633,16 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
     ASSERT_LV3(alpha >= -VALUE_INFINITE && alpha < beta && beta <= VALUE_INFINITE);
     ASSERT_LV3(PvNode || (alpha == beta - 1));
 
+#if !STOCKFISH
+    // 🌈 qsearch()の中でも残り時間の監視を行う。(search()と同じく、main threadのみ)
+    //
+    // 📝 これまではsearch()の先頭でしかcheck_time()を呼んでいなかった。
+    //     将棋では、王手に対する合駒を次々に取られる変化などで、1回のqsearch()が数十万nodeに膨らむことがある。
+    //     main threadがその中にいる間は時間切れの判定が行われず、思考時間を超過して時間切れ負けになることがあった。
+    if (is_mainthread())
+        main_manager()->check_time(*this);
+#endif
+
     // 🤔 Stockfishではここで上記のように千日手に突入できるかのチェックがあるようだが
     //     将棋でこれをやっても強くならないので導入しない。
 #if STOCKFISH
@@ -5190,6 +5200,14 @@ Value Search::YaneuraOuWorker::qsearch(Position& pos, Stack* ss, Value alpha, Va
         value = -qsearch<nodeType, ReadTT>(pos, ss + 1, -beta, -alpha);
 #endif
         undo_move(pos, move);
+
+#if !STOCKFISH
+        // 🌈 探索が停止された場合、その戻り値は信用できないため、
+        //    最善手・置換表を更新せず、直ちに戻る。(search()のStep 22.と同じ扱い)
+        // 💡 これがないと、停止要求が出てもqsearch()を最後まで読み切るまで戻れない。
+        if (threads.stop.load(std::memory_order_relaxed))
+            return VALUE_ZERO;
+#endif
 
 		ASSERT_LV3(value > -VALUE_INFINITE && value < VALUE_INFINITE);
 
