@@ -10,6 +10,7 @@
 - **USE_FINNY_RESETの効果と計測の問題を確認したい** → [計測監査・再比較](finny-reset-measurement-audit-20261030.txt)
 - **追加の高速化案と不採用の理由を知りたい** → [Finny reset追加最適化の実験記録](finny-reset-experiments-20261030.txt)
 - **評価関数ファイルの形式を知りたい** → [16bit重み](nn16.md) / [進行度ファイル](progress-format.md)
+- **指し手の並べ替え(move sorter)の速度を実機で比べたい** → [bench_move_sorter.py](#move-sorterの比較)
 
 ## 探索部・Stockfishの調査
 
@@ -81,3 +82,38 @@ python3 tools/memo/bench_finny_reset_verify.py --build \
 各スクリプトは`--output`以下に生ログと`results.json`などを保存します。既定の保存先は順に`build/finny-reset/`、`build/finny-reset-verified-20261030/`、`build/sfnn-experiments/`、`build/finny-mask-long-20261030/`です。別の測定結果を残すには出力先を分けてください。
 
 実験の結果・採否・計測上の訂正は、この目次の各資料から確認できます。`mask`版などの不採用実装は現行ソースに常時含まれるものではありません。実験フラグを指定しただけで意図した比較が成立するとは限らないため、対応する実装・パッチがあることを確認してください。
+
+## move sorterの比較
+
+[bench_move_sorter.py](bench_move_sorter.py)は、`source/movepick.cpp`のSIMD move sorterの設定だけを変えたエンジンを同じソースからビルドし、速度を比べます。Python 3.8以上の標準ライブラリだけで動きます（Linux、make、コンパイラが必要）。上の実験用ベンチマークとは別系統で、Raspberry Pi 4のような実機でそのまま実行することを想定しています。
+
+| 構成名 | 追加するビルドフラグ | 内容 |
+| --- | --- | --- |
+| `scalar` | `-DUSE_SIMD_MOVE_SORTER=0` | スカラーの挿入ソート。比較の基準。 |
+| `simd` | `-DUSE_SIMD_MOVE_SORTER=1` | SIMDの順位ソート。limit以上の指し手を集めるループは条件分岐あり、16手以下のリストはスカラーのまま。 |
+| `simd_branchfree` | `-DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=0` | 集めるループを分岐なしにしたもの。 |
+| `simd_all`、`simd_branchfree_all` | 上記に`-DMOVE_SORTER_SCALAR_MAX=0`を追加 | 短いリストもSIMDで処理する。既定では比較しない（`--variants`で指定）。 |
+
+`USE_SIMD_MOVE_SORTER`を指定しない通常のビルドでは、AVX2は`simd`、NEONとSSE2は`scalar`と同じ動作です（AVX512は従来どおり専用のsorter）。NEONは実機での計測が済むまで既定を変えていません。
+
+sorterは指し手の並び順を変えないので、どの構成でも探索木は同じです。スクリプトは1スレッド・固定深さの`bench`を構成ごとに交互に実行し、ノード数が全構成で一致することを確認したうえで、同じラウンドどうしの所要時間の比から速度差（中央値・四分位・範囲）を表示します。ノード数が一致しない場合はエラーで止まります。
+
+```sh
+# Raspberry Pi 4。--extra-cppflags には本番のビルドと同じフラグを指定する。
+python3 tools/memo/bench_move_sorter.py --build \
+  --eval-dir /path/to/eval --fv-scale 28 \
+  --target-cpu ARMV8 --compiler clang++-20 \
+  --extra-cppflags "-mcpu=cortex-a72 -DUSE_LAZY_EVALUATE -DUSE_FINNY_TABLES" \
+  --pin 3
+
+# x86-64 (AVX2)
+python3 tools/memo/bench_move_sorter.py --build \
+  --eval-dir /path/to/eval --target-cpu AVX2 --pin 2
+```
+
+- 既定は3構成（`scalar,simd,simd_branchfree`）、各10ラウンド、`bench 64 1 16 default depth`、CPUは最後の1個に固定です。`--rounds`、`--depth`、`--hash`、`--pin`で変更できます。先頭に書いた構成が基準になります。
+- 2番目以降の構成は、最初の構成のオブジェクトファイルを流用して`movepick.cpp`だけをコンパイルし直します（リンク時最適化はやり直し）。すべてを最初からビルドするには`--full-rebuild`を指定します。
+- `--build`を付けなければ、`--output`以下の既存のバイナリで計測だけをやり直します。
+- `--mt-rounds 6`のように指定すると、続けて複数スレッド・固定時間の`bench`（既定は4スレッド、Hash 2048MB、1局面5秒）でNPSも比べます。こちらは探索木が毎回変わるので、ばらつきが大きくなります。
+- 各ラウンドの行に温度とCPU周波数を表示します（取得できる環境のみ）。Raspberry Piでは最後に`vcgencmd get_throttled`の値も表示します。周波数が下がっているラウンドがあるときは、`--cooldown`で実行の間隔を空けて測り直してください。
+- 生の出力は`build/move-sorter/bench.log`、集計は`build/move-sorter/results.json`に保存します（`--output`で変更可）。
