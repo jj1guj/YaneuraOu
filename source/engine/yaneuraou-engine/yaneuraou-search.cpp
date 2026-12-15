@@ -3920,13 +3920,21 @@ moves_loop:  // When in check, search starts here
 				int corrValAdj   = std::abs(correctionValue) / 210590;
                 int doubleMargin = -4 + 212 * PvNode - 182 * !ttCapture - corrValAdj
                                  - 906 * ttMoveHistory / 116517 - (ss->ply > rootDepth) * 44;
+#if STOCKFISH
                 int tripleMargin = 73 + 320 * PvNode - 218 * !ttCapture + 92 * ss->ttPv - corrValAdj
                                  - (ss->ply > rootDepth) * 45;
+#endif
 
                 // 📝 2重延長を制限して探索の組合せ爆発を回避する必要がある。
 
+#if STOCKFISH
                 extension =
                     1 + (value < singularBeta - doubleMargin) + (value < singularBeta - tripleMargin);
+#else
+                // 🌈 将棋では3重延長を行わない。(upstream a76b9f2a, PR #365 の移植)
+                //    分岐数が多い将棋では、3重延長は探索木を大きくするだけで損になる。
+                extension = 1 + (value < singularBeta - doubleMargin);
+#endif
 
                 depth++;
             }
