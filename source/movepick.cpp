@@ -1,6 +1,7 @@
 ﻿#include "movepick.h"
 
 #include <cassert>
+#include <cstring>
 #include <limits>
 
 #include "bitboard.h"
@@ -50,6 +51,30 @@ enum Stages : i8 {
 */
 
 namespace {
+
+// 🌈 AVX512以外でのSIMD move sorterの設定。(ビルド時に -D で上書きできる)
+//
+//    USE_SIMD_MOVE_SORTER   : 1 = 使う / 0 = 使わない(スカラー版の挿入ソート)
+//                             AVX2では既定で使う。(x86で計測済み)
+//                             NEON, SSE2では実機での計測が済むまで既定では使わない。試すときは -DUSE_SIMD_MOVE_SORTER=1 を指定する。
+//    MOVE_SORTER_SCALAR_MAX : 指し手がこの数以下のリストは、スカラー版の処理をそのまま使う。
+//    MOVE_SORTER_BRANCHY    : 1 = limit以上の指し手を集めるループをスカラー版と同じ条件分岐で書く / 0 = 分岐なしで書く
+#if !defined(USE_SIMD_MOVE_SORTER)
+    #if defined(__GNUC__) && defined(USE_AVX2)
+        #define USE_SIMD_MOVE_SORTER 1
+    #else
+        #define USE_SIMD_MOVE_SORTER 0
+    #endif
+#endif
+#if USE_SIMD_MOVE_SORTER && !(defined(__GNUC__) && (defined(USE_AVX2) || defined(USE_SSE2) || defined(USE_NEON)))
+    #error "USE_SIMD_MOVE_SORTER requires GCC/clang and one of AVX2 / SSE2 / NEON."
+#endif
+#ifndef MOVE_SORTER_SCALAR_MAX
+    #define MOVE_SORTER_SCALAR_MAX 16
+#endif
+#ifndef MOVE_SORTER_BRANCHY
+    #define MOVE_SORTER_BRANCHY 1
+#endif
 
 #ifdef USE_AVX512
 // Load the Move, and the ExtMove value, into all lanes of 512-bit registers
@@ -112,6 +137,105 @@ struct MoveSorter {
         write(8, _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
     }
 };
+#elif USE_SIMD_MOVE_SORTER
+// 🌈 AVX512以外(AVX2 / SSE2 / NEON)用のSIMD move sorter。GCC/clangのベクトル拡張で書いてあるので命令セットを問わない。
+//
+//    upstream 84270ef1 (Stockfish由来の順位ソート) の考え方を、将棋向け・4レーンのNEONでも損をしない形に作り直したもの。
+//    ・各要素について「自分より後ろに並ぶ要素の数」をベクトル比較で数え、その順位の位置へ直接書き込む。
+//      同点は元の並び順を保つ(安定)ので、並び替えた結果はスカラー版の挿入ソートと完全に一致する。(探索木は変わらない)
+//    ・将棋は駒を取らない手が100手を超えることも多いので、要素数に上限を設けない(MAX_MOVESまで)。
+//    ・比較はchunk(1ベクトル)あたり1回だけ。自分より前のchunkは「より小さい」、後ろのchunkは「以下」を数える。
+//      (upstreamの実装は固定長(8/16/32)で、chunkごとに添字比較を含む2回の比較を行う。)
+//    ・外側のループは4要素ずつまとめ、各chunkのloadを共有する。
+//
+//    計測用スクリプト : tools/memo/bench_move_sorter.py
+struct MoveSorter {
+    #ifdef USE_AVX2
+    typedef int Vec __attribute__((vector_size(32)));
+    #else
+    typedef int Vec __attribute__((vector_size(16)));
+    #endif
+    static constexpr int LANES        = sizeof(Vec) / sizeof(int);
+    static constexpr int MAX_ELEMENTS = (MAX_MOVES + 7) / 8 * 8;
+
+    int     values[MAX_ELEMENTS + 8];
+    ExtMove moves[MAX_ELEMENTS];
+
+    static Vec load(const int* p) {
+        Vec x;
+        std::memcpy(&x, p, sizeof(Vec));
+        return x;
+    }
+
+    // vals[0..n) の順位を求め、mv[i] を dst[順位] に書き込む。vals は n をLANESの倍数に切り上げた位置まで書き換える。
+    static void write_ranked(ExtMove* dst, int* vals, const ExtMove* mv, int n) {
+        const int chunks = (n + LANES - 1) / LANES, slots = chunks * LANES;
+        // 余りのレーンは最小値で埋める。これらは常に「後ろに並ぶ要素」として数えられる。
+        for (int i = n; i < slots; ++i)
+            vals[i] = std::numeric_limits<int>::min();
+        Vec lane;
+        for (int l = 0; l < LANES; ++l)
+            lane[l] = l;
+
+        // 要素iは、(slots - 1) - (iより後ろに並ぶ要素の数) の位置に入る。
+        // jがiより後ろに並ぶ ⇔ v[j] < v[i] または (v[j] == v[i] かつ j > i)
+        // 比較結果は真のとき-1なので、accには「後ろに並ぶ要素の数」の符号を反転したものが貯まる。
+        const auto first = [&](int i, Vec& vv, Vec& vp1) {
+            const int c = i / LANES, v = vals[i];
+            assert(v > std::numeric_limits<int>::min() && v < std::numeric_limits<int>::max());
+            vv  = Vec{} + v;
+            vp1 = Vec{} + (v + 1);
+            // 自分のchunk: 自分より前のレーンは「より小さい」、後ろのレーンは「以下」を数える。
+            return Vec((vv - Vec(lane > (Vec{} + (i - c * LANES)))) > load(vals + c * LANES));
+        };
+        const auto place = [&](int i, const Vec& acc) {
+            int s = 0;
+            for (int l = 0; l < LANES; ++l)
+                s += acc[l];
+            dst[slots - 1 + s] = mv[i];
+        };
+
+        int i = 0;
+        for (; i + 4 <= n; i += 4)
+        {
+            // 💡 iは4の倍数なので、この4要素は同じchunkに属する。
+            Vec       vv[4], vp1[4], acc[4];
+            const int c = i / LANES;
+            for (int g = 0; g < 4; ++g)
+                acc[g] = first(i + g, vv[g], vp1[g]);
+            for (int k = 0; k < c; ++k)
+            {
+                const Vec x = load(vals + k * LANES);
+                for (int g = 0; g < 4; ++g)
+                    acc[g] += Vec(vv[g] > x);
+            }
+            for (int k = c + 1; k < chunks; ++k)
+            {
+                const Vec x = load(vals + k * LANES);
+                for (int g = 0; g < 4; ++g)
+                    acc[g] += Vec(vp1[g] > x);
+            }
+            for (int g = 0; g < 4; ++g)
+                place(i + g, acc[g]);
+        }
+        for (; i < n; ++i)
+        {
+            Vec       vv, vp1;
+            const int c   = i / LANES;
+            Vec       acc = first(i, vv, vp1);
+            for (int k = 0; k < c; ++k)
+                acc += Vec(vv > load(vals + k * LANES));
+            for (int k = c + 1; k < chunks; ++k)
+                acc += Vec(vp1 > load(vals + k * LANES));
+            place(i, acc);
+        }
+    }
+
+    // values[0..count), moves[0..count) を安定に降順ソートして dst[0..count) に書き込む。
+    void write_sorted(ExtMove* dst, int count) {
+        write_ranked(dst, values, moves, count);
+    }
+};
 #endif
 
 
@@ -159,6 +283,40 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
     sorter.write_sorted(begin, sortedEnd - begin + 1);
     // Use scalar implementation for any remaining elements
     // 残りの要素にはスカラー版の処理を使う。
+#elif USE_SIMD_MOVE_SORTER
+    // 💡 limit以上の要素を元の並び順のままsorterへ集める。
+    //    先頭要素はスカラー版と同じく無条件でソート済み側に含める(limit未満でも)。
+    //    limit未満の要素の退避先(*p = begin[count])もスカラー版の *p = *++sortedEnd と同じなので、
+    //    並び替え後の配列全体がスカラー版と一致する。
+    if (end - begin > MOVE_SORTER_SCALAR_MAX)
+    {
+        MoveSorter sorter;
+        sorter.values[0] = begin->value;
+        sorter.moves[0]  = *begin;
+        isize count = 1;
+#if MOVE_SORTER_BRANCHY
+        for (; p < end && count < MoveSorter::MAX_ELEMENTS; ++p)
+            if (p->value >= limit)
+            {
+                sorter.values[count] = p->value;
+                sorter.moves[count]  = *p;
+                *p                   = begin[count];
+                ++count;
+            }
+#else
+        for (; p < end && count < MoveSorter::MAX_ELEMENTS; ++p)
+        {
+            const bool keep = p->value >= limit;
+            sorter.values[count] = p->value;
+            sorter.moves[count]  = *p;
+            *p = p[(begin + count - p) & -isize(keep)];
+            count += keep;
+        }
+#endif
+        sorter.write_sorted(begin, int(count));
+        sortedEnd = begin + count - 1;
+        // 💡 MAX_ELEMENTS >= MAX_MOVES なので、以下のスカラー版の処理に残りが回ることはない。
+    }
 #endif
 
     for (; p < end; ++p)
