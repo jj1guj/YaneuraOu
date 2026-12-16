@@ -2564,7 +2564,7 @@ SYSV_ABI Value Search::YaneuraOuWorker::search(
 	// priorReduction       : 1手前の局面でのreductionの量
 	// movedPiece           :  moveによって移動させる駒
 
-	int   priorReduction;
+	int   priorReduction, staticEvalDiff;
     Piece movedPiece;
 
 	// capturesSearched : このnodeで生成した、MovePickerから取得した駒を捕獲する指し手を順番に格納する  (+歩の成り)
@@ -3135,7 +3135,13 @@ SYSV_ABI Value Search::YaneuraOuWorker::search(
 		    相手の評価値が悪くなっていっていることを意味している。
 	*/
 
-    opponentWorsening = ss->staticEval > -(ss - 1)->staticEval;
+    // 🌈 静的評価が未設定(VALUE_NONE)なら、評価差は0として扱う。(upstream a9302d31 の移植)
+    //    王手がかかっている局面の ss->staticEval は2手前の値の写しなので、rootから王手が続いている間は
+    //    VALUE_NONE(32002)のままである。これをそのまま足すと、評価差が巨大な正の値になってしまう。
+    staticEvalDiff = is_valid((ss - 1)->staticEval) && is_valid(ss->staticEval)
+                       ? (ss - 1)->staticEval + ss->staticEval
+                       : 0;
+    opponentWorsening = staticEvalDiff > 0;
 
 	// 📝 1手前のreductionに応じた残りdepthの調整
 
@@ -3144,7 +3150,7 @@ SYSV_ABI Value Search::YaneuraOuWorker::search(
 
     if (priorReduction >= 3 && !opponentWorsening)
         depth++;
-    if (priorReduction >= 2 && depth >= 2 && ss->staticEval + (ss - 1)->staticEval > 173)
+    if (priorReduction >= 2 && depth >= 2 && staticEvalDiff > 173)
         depth--;
 
     // Step 6. At non-PV nodes we check for an early TT cutoff. Note that we
@@ -3340,7 +3346,7 @@ SYSV_ABI Value Search::YaneuraOuWorker::search(
     if (((ss - 1)->currentMove).is_ok() && !(ss - 1)->inCheck && !priorCapture)
     {
 #if STOCKFISH
-        int evalDiff = std::clamp(-int((ss - 1)->staticEval + ss->staticEval), -189, 194) + 60;
+        int evalDiff = std::clamp(-staticEvalDiff, -189, 194) + 60;
         mainHistory[~us][((ss - 1)->currentMove).raw()] << evalDiff * 11;
         if (!ttHit && type_of(pos.piece_on(prevSq)) != PAWN
             && ((ss - 1)->currentMove).type_of() != PROMOTION)
@@ -3348,7 +3354,7 @@ SYSV_ABI Value Search::YaneuraOuWorker::search(
 #else
         // やねうら王ではQ8化する。評価差と係数の積はQ16なので65536で割る。
         const int evalDiffQ8 =
-          std::clamp(-int((ss - 1)->staticEval + ss->staticEval) * 256, -48384, 49664) + 15360;
+          std::clamp(-staticEvalDiff * 256, -48384, 49664) + 15360;
         mainHistory[~us][((ss - 1)->currentMove).raw()] << evalDiffQ8 * 2816 / 65536;
         if (!ttHit && type_of(pos.piece_on(prevSq)) != PAWN
             && ((ss - 1)->currentMove).type_of() != PROMOTION)
