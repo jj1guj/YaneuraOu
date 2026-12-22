@@ -55,12 +55,13 @@ namespace {
 // 🌈 AVX512以外でのSIMD move sorterの設定。(ビルド時に -D で上書きできる)
 //
 //    USE_SIMD_MOVE_SORTER   : 1 = 使う / 0 = 使わない(スカラー版の挿入ソート)
-//                             AVX2では既定で使う。(x86で計測済み)
-//                             NEON, SSE2では実機での計測が済むまで既定では使わない。試すときは -DUSE_SIMD_MOVE_SORTER=1 を指定する。
+//                             AVX2, NEONでは既定で使う。(AVX2はx86、NEONはRaspberry Pi 4(Cortex-A72)で計測済み)
+//                             SSE2では実機での計測が済むまで既定では使わない。試すときは -DUSE_SIMD_MOVE_SORTER=1 を指定する。
 //    MOVE_SORTER_SCALAR_MAX : 指し手がこの数以下のリストは、スカラー版の処理をそのまま使う。
 //    MOVE_SORTER_BRANCHY    : 1 = limit以上の指し手を集めるループをスカラー版と同じ条件分岐で書く / 0 = 分岐なしで書く
+//                             既定はNEONでは0、それ以外では1。(Cortex-A72では分岐なしのほうが速かった)
 #if !defined(USE_SIMD_MOVE_SORTER)
-    #if defined(__GNUC__) && defined(USE_AVX2)
+    #if defined(__GNUC__) && (defined(USE_AVX2) || defined(USE_NEON))
         #define USE_SIMD_MOVE_SORTER 1
     #else
         #define USE_SIMD_MOVE_SORTER 0
@@ -73,7 +74,11 @@ namespace {
     #define MOVE_SORTER_SCALAR_MAX 16
 #endif
 #ifndef MOVE_SORTER_BRANCHY
-    #define MOVE_SORTER_BRANCHY 1
+    #if defined(USE_NEON)
+        #define MOVE_SORTER_BRANCHY 0
+    #else
+        #define MOVE_SORTER_BRANCHY 1
+    #endif
 #endif
 
 #ifdef USE_AVX512

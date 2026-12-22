@@ -90,11 +90,20 @@ python3 tools/memo/bench_finny_reset_verify.py --build \
 | 構成名 | 追加するビルドフラグ | 内容 |
 | --- | --- | --- |
 | `scalar` | `-DUSE_SIMD_MOVE_SORTER=0` | スカラーの挿入ソート。比較の基準。 |
-| `simd` | `-DUSE_SIMD_MOVE_SORTER=1` | SIMDの順位ソート。limit以上の指し手を集めるループは条件分岐あり、16手以下のリストはスカラーのまま。 |
+| `simd` | `-DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=1` | SIMDの順位ソート。limit以上の指し手を集めるループは条件分岐あり、16手以下のリストはスカラーのまま。 |
 | `simd_branchfree` | `-DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=0` | 集めるループを分岐なしにしたもの。 |
 | `simd_all`、`simd_branchfree_all` | 上記に`-DMOVE_SORTER_SCALAR_MAX=0`を追加 | 短いリストもSIMDで処理する。既定では比較しない（`--variants`で指定）。 |
 
-`USE_SIMD_MOVE_SORTER`を指定しない通常のビルドでは、AVX2は`simd`、NEONとSSE2は`scalar`と同じ動作です（AVX512は従来どおり専用のsorter）。NEONは実機での計測が済むまで既定を変えていません。
+`USE_SIMD_MOVE_SORTER`などを指定しない通常のビルドでは、AVX2は`simd`、NEONは`simd_branchfree`、SSE2は`scalar`と同じ動作です（AVX512は従来どおり専用のsorter）。`MOVE_SORTER_BRANCHY`の既定はターゲットで異なる（NEONは0、それ以外は1）ので、スクリプトは常に明示して指定します。
+
+NEONの既定は、Raspberry Pi 4（Cortex-A72、clang++-20、`-mcpu=cortex-a72`）での計測に基づいています（2026-12-22、`scalar`に対する速度差の中央値）。
+
+| 構成 | 1スレッド・深さ16（10ラウンド） | 4スレッド・1局面5秒（6ラウンド） |
+| --- | --- | --- |
+| `simd` | +0.25%（四分位 +0.14%〜+0.60%、10回中8回速い） | -1.59%（四分位 -1.83%〜-0.04%、6回中1回速い） |
+| `simd_branchfree` | +0.56%（四分位 +0.45%〜+1.03%、10回中9回速い） | +0.24%（四分位 -0.40%〜+1.22%、6回中4回速い） |
+
+ノード数は3構成とも1,309,725で一致。4スレッドの計測はラウンドごとのばらつきが±2%程度あり、この回数では差を判別できていません。
 
 sorterは指し手の並び順を変えないので、どの構成でも探索木は同じです。スクリプトは1スレッド・固定深さの`bench`を構成ごとに交互に実行し、ノード数が全構成で一致することを確認したうえで、同じラウンドどうしの所要時間の比から速度差（中央値・四分位・範囲）を表示します。ノード数が一致しない場合はエラーで止まります。
 

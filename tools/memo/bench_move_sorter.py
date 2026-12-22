@@ -4,9 +4,12 @@
 The same source is built several times; only the move sorter macros differ:
 
   scalar           -DUSE_SIMD_MOVE_SORTER=0   scalar insertion sort (the baseline)
-  simd             -DUSE_SIMD_MOVE_SORTER=1   SIMD rank sort, branchy collect loop, lists of <= 16 moves stay scalar
-  simd_branchfree  -DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=0
-  simd_all         -DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_SCALAR_MAX=0   (not built by default)
+  simd             -DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=1   SIMD rank sort, branchy collect loop, lists of <= 16 moves stay scalar
+  simd_branchfree  -DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=0   the same with a branch-free collect loop
+  simd_all         -DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=1 -DMOVE_SORTER_SCALAR_MAX=0   (not built by default)
+
+MOVE_SORTER_BRANCHY is always given explicitly, because its default depends on the
+target (0 with NEON, 1 otherwise).
 
 The sorter never changes the order of the moves, so every build searches exactly
 the same tree.  A one-thread fixed-depth `bench` therefore visits the same number
@@ -44,9 +47,9 @@ import time
 
 VARIANTS = {
     "scalar": "-DUSE_SIMD_MOVE_SORTER=0",
-    "simd": "-DUSE_SIMD_MOVE_SORTER=1",
+    "simd": "-DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=1",
     "simd_branchfree": "-DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=0",
-    "simd_all": "-DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_SCALAR_MAX=0",
+    "simd_all": "-DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=1 -DMOVE_SORTER_SCALAR_MAX=0",
     "simd_branchfree_all": "-DUSE_SIMD_MOVE_SORTER=1 -DMOVE_SORTER_BRANCHY=0 -DMOVE_SORTER_SCALAR_MAX=0",
 }
 DEFAULT_VARIANTS = "scalar,simd,simd_branchfree"
